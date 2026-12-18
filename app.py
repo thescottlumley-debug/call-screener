@@ -23,6 +23,87 @@ GITHUB_REPO  = os.environ.get("GITHUB_REPO", "thescottlumley-debug/call-screener
 QUIET_START = int(os.environ.get("QUIET_START_HOUR", "21"))  # 9pm
 QUIET_END   = int(os.environ.get("QUIET_END_HOUR",   "7"))   # 7am
 
+
+# ─────────────────────────────────────────────
+# ✨ Call routing (Property Tax Debt team)
+# Every phone number and email lives in environment variables only.
+# A route with no number set is switched off, and those callers go to
+# Scott's FORWARD / VM / SCHEDULE text flow exactly as before.
+# ─────────────────────────────────────────────
+
+def _env(name, default=""):
+    return (os.environ.get(name) or default).strip()
+
+ROUTES = {
+    "homeowner": {
+        "label":       _env("ROUTE_HOMEOWNER_LABEL", "our property team"),
+        "number":      _env("PTD_APP_INBOUND_NUMBER"),
+        "email":       _env("ROUTE_HOMEOWNER_EMAIL"),
+        "keywords":    ["WARROOM", "WR", "HOMEOWNER"],
+        "description": ("homeowners, heirs or anyone calling about a property, back taxes, "
+                        "a tax sale, a redemption, an offer, or returning a call from "
+                        "Property Tax Debt. The PTD app rings whichever rep is assigned "
+                        "to that caller's property."),
+    },
+    "ann": {
+        "label":       _env("ROUTE_ANN_NAME", "Ann"),
+        "number":      _env("ROUTE_ANN_NUMBER"),
+        "email":       _env("ROUTE_ANN_EMAIL"),
+        "keywords":    ["ANN"],
+        "description": "billing, invoices, payments, bookkeeping, accounting and vendors",
+    },
+    "kylie": {
+        "label":       _env("ROUTE_KYLIE_NAME", "Kylie"),
+        "number":      _env("ROUTE_KYLIE_NUMBER"),
+        "email":       _env("ROUTE_KYLIE_EMAIL"),
+        "keywords":    ["KYLIE"],
+        "description": "closings, closing documents, title companies, closing attorneys and recording",
+    },
+    "casey": {
+        "label":       _env("ROUTE_CASEY_NAME", "Casey"),
+        "number":      _env("ROUTE_CASEY_NUMBER"),
+        "email":       _env("ROUTE_CASEY_EMAIL"),
+        "keywords":    ["CASEY"],
+        "description": "lenders, investors, capital partners and funding",
+    },
+}
+
+# Seconds a routed transfer rings before ARIA takes a voicemail instead.
+# 20 seconds beats most cell phone voicemail, which picks up around 25.
+TRANSFER_TIMEOUT_SECS = int(_env("TRANSFER_TIMEOUT_SECS", "20"))
+
+# Text sent to homeowners who call after hours.
+WEBSITE_URL = _env("WEBSITE_URL", "https://propertytaxdebt.com")
+AFTER_HOURS_HOMEOWNER_TEXT = _env(
+    "AFTER_HOURS_HOMEOWNER_TEXT",
+    "Thank you for calling Property Tax Debt. Our office is closed right now, and "
+    "our team will call you back during business hours. You can also learn more at "
+    + WEBSITE_URL,
+)
+
+# Copy Scott by text on voicemails left for the team (off by default).
+COPY_SCOTT_ON_ROUTED_VM = _env("COPY_SCOTT_ON_ROUTED_VM", "false").lower() in ("1", "true", "yes")
+
+# Email delivery for routed voicemails (any SMTP account).
+SMTP_HOST = _env("SMTP_HOST")
+SMTP_PORT = int(_env("SMTP_PORT", "587"))
+SMTP_USER = _env("SMTP_USER")
+SMTP_PASS = _env("SMTP_PASS")
+SMTP_FROM = _env("SMTP_FROM") or SMTP_USER
+
+
+def route_available(key):
+    return bool(key in ROUTES and ROUTES[key]["number"])
+
+def available_routes():
+    return {k: r for k, r in ROUTES.items() if r["number"]}
+
+def route_for_keyword(text):
+    for key, r in available_routes().items():
+        if text in r["keywords"]:
+            return key
+    return None
+
 call_sessions = {}
 MAX_TURNS = 8
 
@@ -114,14 +195,16 @@ def build_daily_summary():
     voicemails= sum(1 for c in today_calls if "voicemail" in c.get("action", ""))
     blocked   = sum(1 for c in today_calls if "block" in c.get("action", ""))
     relayed   = sum(1 for c in today_calls if "relay" in c.get("action", ""))
+    routed    = sum(1 for c in today_calls if "route" in c.get("action", ""))
 
     lines = [
         f"📊 ARIA Daily Summary — {datetime.now(tz).strftime('%A, %B %d')}",
-        f"Total calls: {total}  |  Forwarded: {forwarded}  |  Voicemails: {voicemails}  |  Blocked: {blocked}  |  Relayed: {relayed}",
+        f"Total calls: {total}  |  Forwarded: {forwarded}  |  Routed to team: {routed}  |  "
+        f"Voicemails: {voicemails}  |  Blocked: {blocked}  |  Relayed: {relayed}",
         "",
     ]
     for c in today_calls[-10:]:  # last 10 calls
-        emoji = {"forward": "✅", "voicemail": "📬", "block": "🚫", "relay": "📲"}.get(
+        emoji = {"forward": "✅", "voicemail": "📬", "block": "🚫", "relay": "📲", "route": "↪️"}.get(
             c.get("action", "").split("_")[0], "📞")
         lines.append(f"{emoji} {c['time']} — {c['name']} — {c['purpose']}")
 
@@ -313,10 +396,13 @@ def save_contacts(contacts):
         json.dump(contacts, f, indent=2)
 
 def name_in_whitelist(text):
+    """True when the caller says an approved name as a whole word.
+    (Plain substring matching sent "tax sales" through as "Les".)"""
     contacts = load_contacts()
     text_lower = text.lower().strip()
     for contact in contacts["approved_names"]:
-        if contact.lower() in text_lower or text_lower in contact.lower():
+        c = contact.lower().strip()
+        if c and re.search(r"(?<![a-z])" + re.escape(c) + r"(?![a-z])", text_lower):
             return True
     return False
 
@@ -519,6 +605,148 @@ def send_sms(to, message):
     except urllib.error.HTTPError as e:
         print(f"[SMS] ERROR {e.code}: {e.read().decode()}")
         return e.code
+    except Exception as e:
+        print(f"[SMS] ERROR {e}")
+        return None
+
+
+# ─────────────────────────────────────────────
+# ✨ Call routing helpers
+# ─────────────────────────────────────────────
+
+def send_email(to, subject, body):
+    """Send a plain text email over SMTP. Returns True when it went out."""
+    if not (to and SMTP_HOST and SMTP_FROM):
+        print(f"[Email] Not sent to {to or 'nobody'}: SMTP not configured")
+        return False
+    import smtplib
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["From"] = SMTP_FROM
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
+    try:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as s:
+            s.starttls()
+            if SMTP_USER:
+                s.login(SMTP_USER, SMTP_PASS)
+            s.send_message(msg)
+        print(f"[Email] Sent to {to}: {subject}")
+        return True
+    except Exception as e:
+        print(f"[Email] ERROR sending to {to}: {e}")
+        return False
+
+
+def deliver_routed_voicemail(route_key, caller_display, caller_id, summary, purpose=None):
+    """Email a voicemail to the team member it was for. Falls back to a text
+    to that person, then to Scott, so a message is never lost."""
+    r = ROUTES.get(route_key, {})
+    label = r.get("label", route_key)
+    tz = pytz.timezone(SCOTT_TIMEZONE)
+    when = datetime.now(tz).strftime("%A, %B %d at %I:%M %p")
+    subject = f"Voicemail from {caller_display}"
+    body = (
+        f"New voicemail taken by ARIA on the office line.\n\n"
+        f"From: {caller_display}\n"
+        f"Callback number: {caller_id}\n"
+        f"When: {when}\n"
+        + (f"About: {purpose}\n" if purpose else "")
+        + f"\nMessage:\n{summary}\n"
+    )
+    delivered = send_email(r.get("email"), subject, body)
+    if not delivered and r.get("number") and route_key != "homeowner":
+        status = send_sms(r["number"], f"📞 Voicemail for {label} from {caller_display}:\n{summary}")
+        delivered = bool(status) and status < 300
+    if not delivered or COPY_SCOTT_ON_ROUTED_VM:
+        prefix = "" if delivered else f"(Couldn't deliver to {label}) "
+        send_sms(SCOTT_REAL_NUMBER, f"📞 {prefix}Voicemail for {label} from {caller_display}:\n{summary}")
+    return delivered
+
+
+def classify_route(transcript):
+    """Decide which team route a message belongs to. Returns a route key or None (Scott)."""
+    routes = available_routes()
+    if not routes or not transcript:
+        return None
+    options = "\n".join(f"- {k}: {r['description']}" for k, r in routes.items())
+    try:
+        resp = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content":
+                f"A caller left this message on the Property Tax Debt office line:\n\"{transcript}\"\n\n"
+                f"Which team route does it belong to?\n{options}\n"
+                f"- scott: anything else, anyone asking for Scott personally, or unclear\n\n"
+                f"Reply ONLY with JSON: {{\"route\": \"ann\"}}"
+            }],
+            response_format={"type": "json_object"},
+            max_tokens=20,
+            temperature=0.0,
+        )
+        key = json.loads(resp.choices[0].message.content).get("route")
+        return key if key in routes else None
+    except Exception as e:
+        print(f"[Classify Route] Error: {e}")
+        return None
+
+
+def begin_route(ccid, route_key, caller_name=None):
+    """Tell the caller who they're being connected to; the transfer fires on speak.ended."""
+    session = call_sessions.get(ccid, {})
+    r = ROUTES[route_key]
+    session["route_key"] = route_key
+    session["route_answered"] = False
+    call_sessions[ccid] = session
+    if route_key == "homeowner":
+        msg = "One moment, I'm connecting you with the team member who handles your property."
+    else:
+        msg = f"One moment, I'm connecting you with {r['label']}."
+    speak(ccid, msg, client_state="route_briefing")
+
+
+def start_route_transfer(ccid):
+    """Ring the team member. ARIA keeps the caller; if nobody answers within
+    TRANSFER_TIMEOUT_SECS the transfer fails and ARIA takes a voicemail."""
+    session = call_sessions.get(ccid)
+    if not session:
+        return
+    route_key = session.get("route_key")
+    r = ROUTES.get(route_key, {})
+    if not r.get("number"):
+        start_voicemail(ccid, session.get("caller_id"), reason="route not configured")
+        return
+    print(f"[Route] Transferring {session.get('caller_id')} to {route_key}")
+    # No "from" is set, so the team member (and the PTD app) sees the caller's
+    # own number. That is how the app matches the caller to their property.
+    status = telnyx_action(ccid, "transfer",
+        to=r["number"],
+        timeout_secs=TRANSFER_TIMEOUT_SECS,
+        target_leg_client_state=encode_state(f"routeleg:{ccid}"),
+    )
+    if status is None or status >= 300:
+        print(f"[Route] Transfer command failed ({status}); taking voicemail")
+        start_voicemail(ccid, session.get("caller_id"), reason="transfer failed", route_key=route_key)
+
+
+def handle_route_leg_event(event_type, payload, original_ccid):
+    """Webhook events for the leg ARIA dialed to a team member."""
+    session = call_sessions.get(original_ccid)
+    if not session:
+        return
+    if event_type in ("call.answered", "call.bridged"):
+        session["route_answered"] = True
+        print(f"[Route] {session.get('route_key')} answered")
+    elif event_type == "call.hangup":
+        if session.get("route_answered"):
+            # They talked and the team member hung up: end the caller's leg too.
+            telnyx_action(original_ccid, "hangup")
+            call_sessions.pop(original_ccid, None)
+        else:
+            cause = payload.get("hangup_cause", "")
+            print(f"[Route] No answer from {session.get('route_key')} ({cause}); taking voicemail")
+            start_voicemail(original_ccid, session.get("caller_id"),
+                            reason="no answer", route_key=session.get("route_key"))
 
 
 # ─────────────────────────────────────────────
@@ -665,6 +893,14 @@ def ai_voicemail_followup(transcript, session):
     vm_turns = session.get("vm_turns", 0)
     vm_history = session.get("vm_history", [])
 
+    route_key = session.get("voicemail_route")
+    if route_key in ROUTES:
+        vm_recipient = f"{ROUTES[route_key]['label']} at Property Tax Debt"
+    elif session.get("after_hours"):
+        vm_recipient = "the Property Tax Debt office"
+    else:
+        vm_recipient = "Scott Lumley"
+
     # After 2 follow-up turns, wrap up
     if vm_turns >= 2:
         return {"done": True, "question": None}
@@ -673,7 +909,7 @@ def ai_voicemail_followup(transcript, session):
         resp = client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[{"role": "user", "content":
-                f"You are ARIA, a professional AI assistant taking a message for Scott Lumley.\n"
+                f"You are ARIA, a professional AI assistant taking a message for {vm_recipient}.\n"
                 f"Caller type: {caller_type}\n"
                 f"The caller just said: \"{transcript}\"\n"
                 f"Previous voicemail exchange: {json.dumps(vm_history)}\n"
@@ -709,20 +945,30 @@ def ai_voicemail_followup(transcript, session):
 # Voicemail
 # ─────────────────────────────────────────────
 
-def start_voicemail(ccid, caller_id, reason=""):
+def start_voicemail(ccid, caller_id, reason="", route_key=None, after_hours=False):
     session = call_sessions.get(ccid, {})
     session["voicemail"] = True
     session["voicemail_caller"] = caller_id
     session["voicemail_reason"] = reason
+    session["voicemail_route"] = route_key
+    session["after_hours"] = after_hours
     session["vm_turns"] = 0
     session["vm_history"] = []
     session["vm_transcript_parts"] = []
     call_sessions[ccid] = session
-    speak(ccid,
-        "Scott is not available right now. Please leave your name, "
-        "a brief message, and the best way to reach you.",
-        client_state="voicemail_prompt"
-    )
+    if after_hours:
+        prompt = ("Thank you for calling. Our office is closed right now. Please leave your name, "
+                  "what you're calling about, and the best way to reach you.")
+    elif route_key == "homeowner":
+        prompt = ("Our team is on other calls right now. Please leave your name, the property "
+                  "address you're calling about, and the best way to reach you.")
+    elif route_key in ROUTES:
+        prompt = (f"{ROUTES[route_key]['label']} isn't available right now. Please leave your name, "
+                  "a brief message, and the best way to reach you.")
+    else:
+        prompt = ("Scott is not available right now. Please leave your name, "
+                  "a brief message, and the best way to reach you.")
+    speak(ccid, prompt, client_state="voicemail_prompt")
 
 def finalize_voicemail(ccid, caller_id, session):
     """Combine all VM transcript parts, clean up, and notify Scott."""
@@ -755,17 +1001,29 @@ def finalize_voicemail(ccid, caller_id, session):
     stored_name = name or (caller_rec.get("name") if caller_rec else None)
     display = f"{stored_name} ({caller_id})" if stored_name else caller_id
 
-    urgency_str = f"\nUrgency: {urgency}/10" if urgency is not None else ""
-    purpose_str = f"\nRe: {purpose}" if purpose else ""
-    type_str = f"\nType: {caller_type}" if caller_type else ""
-    msg = f"📞 Voicemail from {display}:{type_str}{purpose_str}{urgency_str}\n{clean}"
-    print(f"[Voicemail] Notifying Scott: {msg}")
-    send_sms(SCOTT_REAL_NUMBER, msg)
+    # ✨ Who gets this message: the team member it was routed to, or (after
+    # hours) whoever the message is about. Anything else goes to Scott as before.
+    route_key = session.get("voicemail_route")
+    if not route_key and session.get("after_hours"):
+        route_key = classify_route(full_transcript)
+        if route_key == "homeowner":
+            send_sms(caller_id, AFTER_HOURS_HOMEOWNER_TEXT)
+            print(f"[After Hours] Texted website to homeowner {caller_id}")
 
-    speak(ccid,
-        "Thank you. Your message has been saved and Scott will get back to you. Have a great day. Goodbye.",
-        client_state="screened"
-    )
+    if route_key in ROUTES:
+        deliver_routed_voicemail(route_key, stored_name or caller_id, caller_id, clean, purpose)
+        log_daily_call(caller_id, stored_name, f"voicemail_route_{route_key}", purpose or "voicemail")
+        closing = "Thank you. Your message has been saved and our team will get back to you. Goodbye."
+    else:
+        urgency_str = f"\nUrgency: {urgency}/10" if urgency is not None else ""
+        purpose_str = f"\nRe: {purpose}" if purpose else ""
+        type_str = f"\nType: {caller_type}" if caller_type else ""
+        msg = f"📞 Voicemail from {display}:{type_str}{purpose_str}{urgency_str}\n{clean}"
+        print(f"[Voicemail] Notifying Scott: {msg}")
+        send_sms(SCOTT_REAL_NUMBER, msg)
+        closing = "Thank you. Your message has been saved and Scott will get back to you. Have a great day. Goodbye."
+
+    speak(ccid, closing, client_state="screened")
     telnyx_action(ccid, "record_stop")
     telnyx_action(ccid, "hangup")
     call_sessions.pop(ccid, None)
@@ -884,13 +1142,35 @@ def ai_conversation_turn(history, caller_id, turns, session):
     # ✨ Scheduling context
     now_str = current_time_str()
 
+    # ✨ Team routing context (only routes that have a number configured)
+    routes = available_routes()
+    if routes:
+        route_lines = "\n".join(
+            f"- {k} ({r['label']}): {r['description']}" for k, r in routes.items()
+        )
+        routing_context = f"""
+
+TEAM ROUTING — this is also the Property Tax Debt office line. When the caller's
+reason fits one of these, use action=route with "route" set to the key:
+{route_lines}
+- Homeowners: get their name and the property address or county if they know it, then route right away.
+- If the caller asks for one of these people by name, route to them.
+- If the caller asks for Scott personally, is an approved contact, or fits none of these, do NOT route; use forward/relay/schedule/voicemail as below.
+- Never read out anyone's phone number."""
+        route_example = (
+            '\n{{"action":"route","message":"One moment, I\'ll connect you.","name":"Mary","purpose":"tax sale on her home","urgency":6,"caller_type":"personal","scheduled_time":null,"route":"homeowner"}}'
+        ).replace("{{", "{").replace("}}", "}")
+    else:
+        routing_context = ""
+        route_example = ""
+
     system = f"""You are ARIA, Scott Lumley's personal AI assistant answering his phone.
 You are warm, professional, and conversational — like a real executive assistant.
 Current time: {now_str}
 Approved contacts (always forward): {names_list}
 Caller number: {caller_id}{caller_context}{rel_context}{lookup_context}
 Turn: {turns + 1} of {MAX_TURNS}
-Already gathered: {gathered_str}{type_followup}
+Already gathered: {gathered_str}{type_followup}{routing_context}
 
 YOUR GOAL — gather through natural conversation:
 1. Caller's name
@@ -940,7 +1220,7 @@ Reply ONLY with JSON (no extra text):
 {{"action":"relay","message":"Let me check if Scott is available. One moment.","name":"Josh","purpose":"business deal","urgency":6,"caller_type":"business","scheduled_time":null}}
 {{"action":"schedule","message":"Perfect, I have you down for Thursday at 2 PM Central. Scott will call you then.","name":"Josh","purpose":"business proposal","urgency":4,"caller_type":"business","scheduled_time":"Thursday at 2 PM Central"}}
 {{"action":"block","message":"Scott is unavailable for this call. Goodbye.","name":null,"purpose":"spam","urgency":0,"caller_type":"sales","scheduled_time":null}}
-{{"action":"voicemail","message":"Scott is unavailable. Can I take a detailed message for you?","name":"Josh","purpose":"sales call","urgency":2,"caller_type":"sales","scheduled_time":null}}
+{{"action":"voicemail","message":"Scott is unavailable. Can I take a detailed message for you?","name":"Josh","purpose":"sales call","urgency":2,"caller_type":"sales","scheduled_time":null}}{route_example}
 
 All fields except message are optional and can be null."""
 
@@ -981,6 +1261,7 @@ def sms_webhook():
       FORWARD / F       → connect waiting caller
       VM                → send waiting caller to voicemail
       SCHEDULE          → book a callback for waiting caller (ARIA asks for time)
+      ANN / KYLIE / CASEY / WARROOM → send the waiting caller to that team member
       ADD +1XXXXXXXXXX  → add to whitelist
       REMOVE +1XXXXXXXX → remove from whitelist
       STATUS            → system status
@@ -1054,6 +1335,24 @@ def sms_webhook():
             )
             start_listening(relay_ccid)
             send_sms(SCOTT_REAL_NUMBER, f"📅 Asking {name or relay_caller_id} for their preferred callback time.")
+
+    # ── ✨ Route the waiting caller to a team member (ANN, KYLIE, CASEY, WARROOM) ──
+    elif route_for_keyword(text):
+        if not pending_relay:
+            send_sms(SCOTT_REAL_NUMBER, "ℹ️ No calls currently waiting for your decision.")
+            return jsonify({"status": "ok"})
+        route_key = route_for_keyword(text)
+        relay_caller_id, relay_ccid = next(iter(pending_relay.items()))
+        pending_relay.pop(relay_caller_id, None)
+        session = call_sessions.get(relay_ccid, {})
+        session["relay_sent"] = False
+        name = session.get("caller_name")
+        stop_hold_music(relay_ccid)
+        begin_route(relay_ccid, route_key, name)
+        update_caller_record(relay_caller_id, action=f"routed_by_scott_{route_key}",
+                              increment_count=False)
+        send_sms(SCOTT_REAL_NUMBER,
+                 f"↪️ Sending {name or relay_caller_id} to {ROUTES[route_key]['label']}.")
 
     # ── ✨ List appointments ──
     elif text == "APPTS":
@@ -1213,6 +1512,7 @@ def sms_webhook():
             "FORWARD or F → connect caller\n"
             "VM → voicemail\n"
             "SCHEDULE or S → book callback\n"
+            "ANN / KYLIE / CASEY / WARROOM → send caller to that person\n"
             "APPTS → list callbacks\n"
             "ADD +1XXXXXXXXXX → whitelist\n"
             "REMOVE +1XXXXXXXXXX → unwhitelist\n"
@@ -1239,6 +1539,12 @@ def webhook():
     caller_id  = payload.get("from", "Unknown")
 
     print(f"[{event_type}] from={caller_id}")
+
+    # ✨ Events for the leg ARIA dialed to a team member during a routed transfer
+    leg_state = decode_state(payload.get("client_state", ""))
+    if leg_state.startswith("routeleg:"):
+        handle_route_leg_event(event_type, payload, leg_state.split(":", 1)[1])
+        return jsonify({"status": "ok"})
 
     session_exists = ccid in call_sessions
     direction  = payload.get("direction", "")
@@ -1308,7 +1614,7 @@ def webhook():
             tz   = pytz.timezone(SCOTT_TIMEZONE)
             hour = datetime.now(tz).hour
             print(f"[Quiet hours] {hour}h — voicemail")
-            start_voicemail(ccid, caller_id, reason="quiet hours")
+            start_voicemail(ccid, caller_id, reason="quiet hours", after_hours=True)
 
         elif is_dnd():
             print(f"[DND] Active — sending {caller_id} to voicemail")
@@ -1369,6 +1675,10 @@ def webhook():
                 print(f"[Briefing done] Transferring {name} to {to_number}")
                 telnyx_action(ccid, "transfer", to=to_number)
                 call_sessions.pop(ccid, None)
+
+        elif client_state == "route_briefing":
+            # Caller heard who they're being connected to — now ring that person
+            start_route_transfer(ccid)
 
         elif client_state == "relay_hold":
             # After hold message finishes, start hold music + listen for voicemail opt-out
@@ -1570,7 +1880,12 @@ def webhook():
             session["transfer_to"] = SCOTT_REAL_NUMBER
             speak(ccid, briefing, client_state="briefing")
 
-        elif action == "relay":
+        elif action == "route" and route_available(result.get("route")):
+            # ✨ Send the caller to the team member who handles this
+            begin_route(ccid, result["route"], session.get("caller_name"))
+
+        elif action in ("relay", "route"):
+            # "route" lands here only when that route has no number set: Scott decides by text
             if session.get("relay_sent"):
                 # Already waiting — don't re-send, just stay quiet
                 print(f"[Relay] Already waiting for Scott's decision, ignoring transcript")
